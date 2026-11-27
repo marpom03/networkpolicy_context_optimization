@@ -14,8 +14,6 @@ The proposed method combines policy-aware filtering, microservice dependency ana
 
 ## Current Status
 
-## Current Status
-
 A local Kubernetes environment has been deployed using kind, Cilium, and Hubble.
 
 A reduced OpenTelemetry Demo deployment is running with selected microservices and supporting components.
