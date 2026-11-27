@@ -14,13 +14,21 @@ The proposed method combines policy-aware filtering, microservice dependency ana
 
 ## Current Status
 
+## Current Status
+
 A local Kubernetes environment has been deployed using kind, Cilium, and Hubble.
 
 A reduced OpenTelemetry Demo deployment is running with selected microservices and supporting components.
 
-Three functional communication scenarios (F1–F3) have been implemented and tested. Their NetworkPolicy configurations were validated through controlled blocking and restoration of network communication, with results observed in Hubble.
+Three functional communication scenarios (F1–F3) have been implemented and validated through controlled network communication tests.
 
-Initial Python-based telemetry analysis is available. Experiment automation, the proposed context selection algorithm, and LLM integration are planned.
+A Python-based experiment runner generates concurrent F1–F3 traffic and captures Hubble flows, application outcomes, and active NetworkPolicy configurations.
+
+Hubble telemetry normalization has been implemented and validated using both forwarded and policy-denied traffic.
+
+Four NetworkPolicy variants (Correct, Missing, Excessive, and Mixed) have been implemented manually validated for F3.
+
+Automated policy-variant execution, telemetry aggregation, context selection, and LLM integration are planned.
 
 ## Infrastructure
 
@@ -100,6 +108,12 @@ networkpolicy_context_optimization/
 │   ├── kind_config.yaml
 │   └── otel_values.yaml
 ├── networkpolicies/
+│   ├── variants/
+│   │   └── f3/
+│   │       ├── correct.yaml
+│   │       ├── excessive.yaml
+│   │       ├── missing.yaml
+│   │       └── mixed.yaml
 │   ├── f1_allow_recommendation.yaml
 │   ├── f1_isolate_product_catalog_ingress.yaml
 │   ├── f2_allow_astronomy_db.yaml
@@ -109,7 +123,8 @@ networkpolicy_context_optimization/
 ├── scenarios/
 │   └── functional_scenarios.yaml
 ├── src/
-│   └── analyze_flows.py
+│   ├── normalize_flows.py
+│   └── run_experiment.py
 ├── pyproject.toml
 ├── .python-version
 ├── .gitignore
@@ -126,7 +141,7 @@ The research focuses on:
 3. Optimizing context selection under a limited token budget.
 4. Evaluating LLM-based NetworkPolicy verification across correct, missing, excessive, and mixed configurations.
 
-**Next steps:** Automate experimental data collection, implement the context selection algorithm, and evaluate it against baseline methods.
+**Next steps:** Extend experiment automation with controlled TCP probes, automate NetworkPolicy variant execution, and implement telemetry aggregation and token-budget-aware context selection.
 
 ## Acknowledgments
 

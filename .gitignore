@@ -28,3 +28,9 @@ infrastructure/data/processed/
 # Temporary files
 *.log
 *.tmp
+
+# Experimental data
+infrastructure/data/
+
+# Documentations
+docs/
