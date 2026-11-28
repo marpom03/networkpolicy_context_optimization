@@ -24,7 +24,7 @@ A Python-based experiment runner generates concurrent F1–F3 traffic and captur
 
 Hubble telemetry normalization has been implemented and validated using both forwarded and policy-denied traffic.
 
-Four NetworkPolicy variants (Correct, Missing, Excessive, and Mixed) have been implemented manually validated for F3.
+Four NetworkPolicy variants (Correct, Missing, Excessive, and Mixed) have been implemented manually and validated for F3.
 
 Automated policy-variant execution, telemetry aggregation, context selection, and LLM integration are planned.
 
