@@ -26,6 +26,8 @@ Hubble telemetry normalization has been implemented and validated using both for
 
 Four NetworkPolicy variants (Correct, Missing, Excessive, and Mixed) have been implemented manually and validated for F3.
 
+Controlled TCP connectivity probes have been integrated into the experiment runner and validated across four NetworkPolicy variants.
+
 Automated policy-variant execution, telemetry aggregation, context selection, and LLM integration are planned.
 
 ## Infrastructure
@@ -122,7 +124,9 @@ networkpolicy_context_optimization/
 │   └── functional_scenarios.yaml
 ├── src/
 │   ├── normalize_flows.py
-│   └── run_experiment.py
+│   ├── run_experiment.py
+│   ├── tcp_probes.py
+│   └── traffic_generator.py
 ├── pyproject.toml
 ├── .python-version
 ├── .gitignore

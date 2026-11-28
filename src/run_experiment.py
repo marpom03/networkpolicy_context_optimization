@@ -1,163 +1,104 @@
-"""Capture application-wide Hubble flows while generating reproducible F1-F3 traffic.
+"""Capture Hubble flows while generating reproducible F1-F3 traffic.
 
-Runs with the CURRENT NetworkPolicies; does not apply or change policies.
+Optionally performs controlled TCP connectivity probes from the cart Pod.
+Uses currently active NetworkPolicies without applying or modifying them.
 """
 
 import argparse
 import concurrent.futures
 import json
-import random
 import subprocess
 import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from tcp_probes import (
+    PROBE_CONTAINER,
+    PROBE_TARGETS,
+    ensure_probe_container,
+    execute_probe,
+    make_probe_schedule,
+    summarize_probes,
+)
+from traffic_generator import (
+    execute_request,
+    make_schedule,
+    summarize_requests,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = ROOT / "infrastructure" / "data" / "runs"
 NAMESPACE = "otel-demo"
 
-REQUEST_SCRIPT = """
-import grpc
-import demo_pb2
-import demo_pb2_grpc
-import sys
-
-scenario, user_id = sys.argv[1], sys.argv[2]
-targets = {
-    "F1": ("recommendation:8080", demo_pb2_grpc.RecommendationServiceStub),
-    "F2": ("product-catalog:8080", demo_pb2_grpc.ProductCatalogServiceStub),
-    "F3": ("cart:8080", demo_pb2_grpc.CartServiceStub),
-}
-address, stub_class = targets[scenario]
-with grpc.insecure_channel(address) as channel:
-    stub = stub_class(channel)
-    if scenario == "F1":
-        result = stub.ListRecommendations(
-            demo_pb2.ListRecommendationsRequest(user_id=user_id, product_ids=[]), timeout=10
-        )
-        print("Recommendations:", len(result.product_ids))
-    elif scenario == "F2":
-        result = stub.ListProducts(demo_pb2.Empty(), timeout=10)
-        print("Products:", len(result.products))
-    else:
-        result = stub.GetCart(demo_pb2.GetCartRequest(user_id=user_id), timeout=10)
-        print("Cart items:", len(result.items))
-"""
-
 
 def run_command(args, timeout=15):
+    """Execute a command and require successful completion."""
     return subprocess.run(
-        args, text=True, capture_output=True, timeout=timeout, check=True
+        args,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=True,
     )
 
 
-def execute_request(scenario, user_id, planned_delay, start_monotonic):
-    remaining = start_monotonic + planned_delay - time.monotonic()
-    if remaining > 0:
-        time.sleep(remaining)
-    started = datetime.now(UTC).isoformat()
-    began = time.monotonic()
-    command = [
-        "kubectl",
-        "exec",
-        "-n",
-        NAMESPACE,
-        "deploy/recommendation",
-        "--",
-        "/venv/bin/python",
-        "-c",
-        REQUEST_SCRIPT,
-        scenario,
-        user_id,
-    ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, timeout=25, check=False
-        )
-        status = result.returncode == 0
-        stdout, stderr = result.stdout.strip(), result.stderr.strip()
-        exit_code = result.returncode
-    except subprocess.TimeoutExpired as exc:
-        status, stdout, stderr, exit_code = False, "", f"Timeout: {exc}", None
+def write_jsonl(path, records):
+    """Write records to a JSONL file."""
+    with path.open("w", encoding="utf-8") as output:
+        for record in records:
+            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def summarize_hubble(hubble_path):
+    """Count captured Hubble flow records and observed workloads."""
+    valid_flows = 0
+    malformed_lines = 0
+    observed: set[str] = set()
+
+    with hubble_path.open(encoding="utf-8") as input_file:
+        for line in input_file:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                malformed_lines += 1
+                continue
+
+            flow = record.get("flow")
+
+            if not isinstance(flow, dict) or not flow:
+                continue
+
+            valid_flows += 1
+
+            for side in ("source", "destination"):
+                endpoint = flow.get(side) or {}
+
+                for workload in endpoint.get("workloads") or []:
+                    name = workload.get("name")
+
+                    if name:
+                        observed.add(name)
+
     return {
-        "scenario": scenario,
-        "user_id": user_id,
-        "planned_delay_s": round(planned_delay, 3),
-        "started_at": started,
-        "finished_at": datetime.now(UTC).isoformat(),
-        "duration_ms": round((time.monotonic() - began) * 1000),
-        "success": status,
-        "exit_code": exit_code,
-        "stdout": stdout,
-        "stderr": stderr,
+        "valid_flow_records": valid_flows,
+        "malformed_lines": malformed_lines,
+        "observed_workloads": sorted(observed),
     }
 
 
-def make_schedule(count, duration, seed):
-    rng = random.Random(seed)
-    jobs = []
-    for scenario in ("F1", "F2", "F3"):
-        for index in range(count):
-            delay = rng.uniform(0, duration)
-            user_id = f"npo-{scenario.lower()}-{index:03d}"
-            jobs.append((scenario, user_id, delay))
-    jobs.sort(key=lambda item: item[2])
-    return jobs
+def capture_experiment(
+    hubble_path,
+    hubble_error_path,
+    request_schedule,
+    probe_schedule,
+    probe_pod,
+    workers,
+):
+    """Capture Hubble flows while executing scheduled network operations."""
+    request_results = []
+    probe_results = []
 
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--label",
-        default="baseline",
-        help="Descriptive label; does not configure policies",
-    )
-    parser.add_argument("--count", type=int, default=5, help="Requests per scenario")
-    parser.add_argument(
-        "--duration", type=float, default=20.0, help="Scheduling interval in seconds"
-    )
-    parser.add_argument(
-        "--workers", type=int, default=3, help="Maximum concurrent requests"
-    )
-    parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
-    if args.count < 1 or args.duration <= 0 or args.workers < 1:
-        parser.error("--count and --workers must be positive; --duration must be > 0")
-
-    # Fail early if services are not reachable; do not mislabel broken captures.
-    run_command(
-        [
-            "kubectl",
-            "rollout",
-            "status",
-            "-n",
-            NAMESPACE,
-            "deployment/recommendation",
-            "--timeout=20s",
-        ],
-        timeout=25,
-    )
-    run_command(["hubble", "status", "-P"], timeout=20)
-    policies = run_command(
-        ["kubectl", "get", "networkpolicy", "-n", NAMESPACE, "-o", "yaml"], timeout=20
-    ).stdout
-
-    run_id = f"{datetime.now(UTC):%Y%m%d_%H%M%S}_{args.label}_{uuid.uuid4().hex[:6]}"
-    run_dir = OUTPUT_DIR / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
-    (run_dir / "networkpolicies.yaml").write_text(policies, encoding="utf-8")
-    hubble_path = run_dir / "hubble.jsonl"
-    hubble_error_path = run_dir / "hubble.stderr.log"
-    schedule = make_schedule(args.count, args.duration, args.seed)
-    results = []
-    started_at = None
-    finished_at = None
-    hubble_exit_code = None
-
-    print(
-        f"Capturing {NAMESPACE} traffic; {len(schedule)} scheduled requests -> {run_dir}"
-    )
     with (
         hubble_path.open("w", encoding="utf-8") as raw,
         hubble_error_path.open("w", encoding="utf-8") as err,
@@ -176,56 +117,193 @@ def main():
             stdout=raw,
             stderr=err,
         )
+
         try:
             time.sleep(3)
+
             if proc.poll() is not None:
                 raise RuntimeError(
-                    f"Hubble capture terminated before requests (exit {proc.returncode})"
+                    "Hubble capture terminated before requests "
+                    f"(exit {proc.returncode})"
                 )
+
             started_at = datetime.now(UTC).isoformat()
             base = time.monotonic()
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=args.workers
-            ) as executor:
-                futures = [
-                    executor.submit(execute_request, s, u, d, base)
-                    for s, u, d in schedule
-                ]
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {}
+
+                for scenario, user_id, delay in request_schedule:
+                    future = executor.submit(
+                        execute_request,
+                        scenario,
+                        user_id,
+                        delay,
+                        base,
+                    )
+                    futures[future] = "request"
+
+                for probe_id, attempt, delay in probe_schedule:
+                    future = executor.submit(
+                        execute_probe,
+                        probe_id,
+                        attempt,
+                        probe_pod,
+                        delay,
+                        base,
+                    )
+                    futures[future] = "probe"
+
                 for future in concurrent.futures.as_completed(futures):
-                    results.append(future.result())
+                    result = future.result()
+
+                    if futures[future] == "request":
+                        request_results.append(result)
+                    else:
+                        probe_results.append(result)
+
             finished_at = datetime.now(UTC).isoformat()
+
+            # Allow final network observations to reach Hubble.
             time.sleep(3)
+
         finally:
             if proc.poll() is None:
                 proc.terminate()
+
             try:
                 hubble_exit_code = proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 hubble_exit_code = proc.wait(timeout=5)
 
-    results.sort(key=lambda item: item["started_at"])
-    with (run_dir / "requests.jsonl").open("w", encoding="utf-8") as output:
-        for entry in results:
-            output.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return (
+        request_results,
+        probe_results,
+        started_at,
+        finished_at,
+        hubble_exit_code,
+    )
 
-    valid_flows = 0
-    malformed_lines = 0
-    observed = set()
-    with hubble_path.open(encoding="utf-8") as input_file:
-        for line in input_file:
-            try:
-                record = json.loads(line)
-                flow = record.get("flow")
-                if not flow:
-                    continue
-                valid_flows += 1
-                for side in ("source", "destination"):
-                    endpoint = flow.get(side) or {}
-                    for workload in endpoint.get("workloads") or []:
-                        observed.add(workload.get("name"))
-            except json.JSONDecodeError:
-                malformed_lines += 1
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+
+    parser.add_argument(
+        "--label",
+        default="baseline",
+        help="Descriptive label; does not configure policies",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=5,
+        help="Application requests per scenario",
+    )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=20.0,
+        help="Scheduling interval in seconds",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=3,
+        help="Maximum concurrent operations",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--probes",
+        action="store_true",
+        help="Enable controlled TCP connectivity probes",
+    )
+    parser.add_argument(
+        "--probe-count",
+        type=int,
+        default=3,
+        help="TCP attempts per target when probes are enabled",
+    )
+
+    args = parser.parse_args()
+
+    if args.count < 1 or args.duration <= 0 or args.workers < 1:
+        parser.error("--count and --workers must be positive; --duration must be > 0")
+
+    if args.probe_count < 1:
+        parser.error("--probe-count must be positive")
+
+    run_command(
+        [
+            "kubectl",
+            "rollout",
+            "status",
+            "-n",
+            NAMESPACE,
+            "deployment/recommendation",
+            "--timeout=20s",
+        ],
+        timeout=25,
+    )
+
+    run_command(["hubble", "status", "-P"], timeout=20)
+
+    probe_pod = ensure_probe_container() if args.probes else None
+
+    policies = run_command(
+        ["kubectl", "get", "networkpolicy", "-n", NAMESPACE, "-o", "yaml"],
+        timeout=20,
+    ).stdout
+
+    run_id = f"{datetime.now(UTC):%Y%m%d_%H%M%S}_{args.label}_{uuid.uuid4().hex[:6]}"
+
+    run_dir = OUTPUT_DIR / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+
+    (run_dir / "networkpolicies.yaml").write_text(policies, encoding="utf-8")
+
+    hubble_path = run_dir / "hubble.jsonl"
+    hubble_error_path = run_dir / "hubble.stderr.log"
+
+    request_schedule = make_schedule(args.count, args.duration, args.seed)
+
+    probe_schedule = (
+        make_probe_schedule(args.probe_count, args.duration, args.seed)
+        if args.probes
+        else []
+    )
+
+    print(
+        f"Capturing {NAMESPACE} traffic: "
+        f"{len(request_schedule)} application requests, "
+        f"{len(probe_schedule)} TCP probes -> {run_dir}"
+    )
+
+    (
+        request_results,
+        probe_results,
+        started_at,
+        finished_at,
+        hubble_exit_code,
+    ) = capture_experiment(
+        hubble_path,
+        hubble_error_path,
+        request_schedule,
+        probe_schedule,
+        probe_pod,
+        args.workers,
+    )
+
+    request_results.sort(key=lambda record: record["started_at"])
+    probe_results.sort(key=lambda record: record["started_at"])
+
+    write_jsonl(run_dir / "requests.jsonl", request_results)
+
+    if args.probes:
+        write_jsonl(run_dir / "probes.jsonl", probe_results)
+
+    hubble_summary = summarize_hubble(hubble_path)
+    hubble_summary["exit_code_after_termination"] = hubble_exit_code
 
     metadata = {
         "run_id": run_id,
@@ -239,37 +317,40 @@ def main():
             "workers": args.workers,
             "seed": args.seed,
         },
-        "request_counts": {
-            scenario: {
-                "total": sum(r["scenario"] == scenario for r in results),
-                "success": sum(
-                    r["scenario"] == scenario and r["success"] for r in results
-                ),
-            }
-            for scenario in ("F1", "F2", "F3")
+        "probes": {
+            "enabled": args.probes,
+            "source_pod": probe_pod,
+            "container": PROBE_CONTAINER if args.probes else None,
+            "count_per_target": args.probe_count if args.probes else 0,
+            "targets": PROBE_TARGETS if args.probes else {},
+            "results": summarize_probes(probe_results) if args.probes else {},
         },
-        "hubble": {
-            "valid_flow_records": valid_flows,
-            "malformed_lines": malformed_lines,
-            "exit_code_after_termination": hubble_exit_code,
-            "observed_workloads": sorted(x for x in observed if x),
-        },
-        "note": "This label is not ground truth. NetworkPolicies are captured, not modified.",
+        "request_counts": summarize_requests(request_results),
+        "hubble": hubble_summary,
+        "note": (
+            "The run label is not ground truth. "
+            "NetworkPolicies are captured, not modified. "
+            "Probe outcomes are stored separately from Hubble telemetry."
+        ),
     }
+
     (run_dir / "metadata.json").write_text(
         json.dumps(metadata, indent=2), encoding="utf-8"
     )
+
     print(
         json.dumps(
             {
                 "run_dir": str(run_dir),
                 "requests": metadata["request_counts"],
+                "probes": metadata["probes"]["results"],
                 "hubble": metadata["hubble"],
             },
             indent=2,
         )
     )
-    if valid_flows == 0:
+
+    if hubble_summary["valid_flow_records"] == 0:
         print("WARNING: no Hubble flow records captured; inspect hubble.stderr.log")
 
 
